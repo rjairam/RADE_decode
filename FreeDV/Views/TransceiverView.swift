@@ -5,8 +5,10 @@ import CoreLocation
 /// Main transceiver UI — professional ham radio interface with dark theme.
 struct TransceiverView: View {
     var reporter: FreeDVReporter
-    var radioController: IcomRadioController
+    @ObservedObject var radioController: RadioController
     @StateObject private var viewModel = TransceiverViewModel()
+    @AppStorage("audioInputSource") private var source = AudioInputSource.device.rawValue
+    private var usingFlex: Bool { source == AudioInputSource.flexRadio.rawValue }
     @Environment(\.modelContext) private var modelContext
     @State private var isOutdoorMode = false
     /// Waterfall is replaced by the reception-reports panel during TX, and
@@ -24,130 +26,32 @@ struct TransceiverView: View {
                     .ignoresSafeArea()
                 
                 GeometryReader { geo in
-                    VStack(spacing: 0) {
-                        // Top info bar: Sync + SNR + Freq offset
-                        HStack {
-                            StatusBar(
-                                syncState: viewModel.syncState,
-                                syncStateText: viewModel.syncStateText,
-                                syncStateColor: viewModel.syncStateColor,
-                                snr: viewModel.snr,
-                                freqOffset: viewModel.freqOffset,
-                                isRunning: viewModel.isRunning,
-                                reporterEnabled: reporter.isEnabled,
-                                reporterConnected: reporter.isConnected
-                            )
-                            
-                            // Recording indicator
-                            if viewModel.isRecording {
-                                Circle()
-                                    .fill(.red)
-                                    .frame(width: 8, height: 8)
-                                    .padding(.leading, 4)
+                    // A short landscape window puts the dial and PTT beside the meters.
+                    let compact = usingFlex && geo.size.height < 480
+                    let sideBySide = compact && geo.size.width > 560
+                    let layout = sideBySide ? AnyLayout(HStackLayout(spacing: 0))
+                                            : AnyLayout(VStackLayout(spacing: 0))
+                    let reserve: CGFloat = sideBySide ? 140 : (compact ? 365 : 440)
+                    let displayHeight = usingFlex
+                        ? max(80, min(geo.size.height * (sideBySide ? 0.65 : 0.40), geo.size.height - reserve))
+                        : geo.size.height * 0.40
+                    layout {
+                        display(displayHeight: displayHeight)
+                        if !sideBySide { Spacer(minLength: 0) }
+                        VStack(spacing: 0) {
+                            // Network radio control (frequency / mode / PTT)
+                            if viewModel.usingRadioSource {
+                                RadioControlPanel(viewModel: viewModel, flex: usingFlex ? radioController.flex : nil)
+                                    .padding(.horizontal, 16)
+                                    .padding(.bottom, 8)
                             }
 
-                            // Experimental codec reminder
-                            if RADEMode.v2FeatureAvailable && radeV2Enabled {
-                                Text("V2 EXPERIMENTAL")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.25))
-                                    .foregroundStyle(.orange)
-                                    .clipShape(Capsule())
-                                    .padding(.leading, 4)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-
-                        // Spectrum + Waterfall stacked display; while
-                        // transmitting it becomes the reception-reports panel.
-                        Group {
-                            if showTxReports {
-                                TxReportsView(reporter: reporter,
-                                              isTransmitting: viewModel.radioIsTransmitting)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: geo.size.height * 0.40)
-                                    .background(Color.white.opacity(0.03))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8)
-                                            .stroke(viewModel.radioIsTransmitting
-                                                    ? Color.red.opacity(0.4)
-                                                    : Color.white.opacity(0.1),
-                                                    lineWidth: 0.8)
-                                    )
-                            } else {
-                                // Spectrum (when FFT is on) + band activity from
-                                // FreeDV Reporter — the waterfall is gone: it cost
-                                // CPU and finding active frequencies is what the
-                                // activity list does better.
-                                VStack(spacing: 1) {
-                                    if viewModel.effectiveFFTEnabled {
-                                        SpectrumView(fftData: viewModel.fftData)
-                                            .frame(height: geo.size.height * 0.16)
-                                    }
-                                    BandActivityView(reporter: reporter, viewModel: viewModel)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: geo.size.height * (viewModel.effectiveFFTEnabled ? 0.24 : 0.40))
-                                        .background(Color.white.opacity(0.03))
-                                }
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .stroke(Color.white.opacity(0.1), lineWidth: 0.5)
-                                )
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        
-                        // Level meters. While transmitting, the IN meter (RX
-                        // modem level) is meaningless, so it becomes the MIC
-                        // meter: the post-AGC speech level fed to the encoder.
-                        VStack(spacing: 6) {
-                            if viewModel.radioIsTransmitting {
-                                MeterView(label: "MIC", level: viewModel.txSpeechLevel)
-                            } else {
-                                MeterView(label: "IN", level: viewModel.inputLevel)
-                            }
-                            MeterView(label: "OUT", level: viewModel.outputLevel)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                        
-                        // Decoded callsign banner (auto-dismisses after 10s)
-                        if !viewModel.decodedCallsign.isEmpty {
-                            HStack(spacing: 6) {
-                                Image(systemName: "antenna.radiowaves.left.and.right")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(.green)
-                                Text(viewModel.decodedCallsign)
-                                    .font(.system(size: 18, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.green)
-                            }
-                            .padding(.vertical, 8)
-                            .padding(.horizontal, 20)
-                            .background(Color.green.opacity(0.1))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .padding(.top, 10)
-                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                        }
-                        
-                        Spacer()
-
-                        // IC-705 radio control (frequency / mode / PTT)
-                        if viewModel.usingRadioSource {
-                            RadioControlPanel(viewModel: viewModel)
+                            // Bottom control area: Start/Stop
+                            BottomControls(viewModel: viewModel, compact: compact)
                                 .padding(.horizontal, 16)
-                                .padding(.bottom, 8)
+                                .padding(.bottom, compact ? 4 : 16)
                         }
-
-                        // Bottom control area: Start/Stop
-                        BottomControls(viewModel: viewModel)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 16)
+                        .frame(maxWidth: .infinity)
                     }
                 }
             }
@@ -214,13 +118,133 @@ struct TransceiverView: View {
             }
         }
     }
+
+    private func display(displayHeight: CGFloat) -> some View {
+        let showSpectrum = viewModel.effectiveFFTEnabled && (!usingFlex || displayHeight >= 125)
+        return VStack(spacing: 0) {
+            // Top info bar: Sync + SNR + Freq offset
+            HStack {
+                StatusBar(
+                    syncState: viewModel.syncState,
+                    syncStateText: viewModel.syncStateText,
+                    syncStateColor: viewModel.syncStateColor,
+                    snr: viewModel.snr,
+                    freqOffset: viewModel.freqOffset,
+                    isRunning: viewModel.isRunning,
+                    transmitting: viewModel.radioIsTransmitting,
+                    reporterEnabled: reporter.isEnabled,
+                    reporterConnected: reporter.isConnected
+                )
+
+                // Recording indicator
+                if viewModel.isRecording {
+                    Circle()
+                        .fill(.red)
+                        .frame(width: 8, height: 8)
+                        .padding(.leading, 4)
+                }
+
+                // Experimental codec reminder
+                if RADEMode.v2FeatureAvailable && radeV2Enabled {
+                    Text("V2 EXPERIMENTAL")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.25))
+                        .foregroundStyle(.orange)
+                        .clipShape(Capsule())
+                        .padding(.leading, 4)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+
+            // Spectrum and band activity. While
+            // transmitting it becomes the reception-reports panel.
+            Group {
+                if showTxReports {
+                    TxReportsView(reporter: reporter,
+                                  isTransmitting: viewModel.radioIsTransmitting)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: displayHeight)
+                        .background(Color.white.opacity(0.03))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(viewModel.radioIsTransmitting
+                                        ? Color.red.opacity(0.4)
+                                        : Color.white.opacity(0.1),
+                                        lineWidth: 0.8)
+                        )
+                } else {
+                    // Spectrum (when FFT is on) + band activity from
+                    // FreeDV Reporter — the waterfall is gone: it cost
+                    // CPU and finding active frequencies is what the
+                    // activity list does better.
+                    VStack(spacing: 1) {
+                        if showSpectrum {
+                            SpectrumView(fftData: viewModel.fftData)
+                                .frame(height: displayHeight * 0.40)
+                        }
+                        BandActivityView(reporter: reporter, viewModel: viewModel)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: displayHeight * (showSpectrum ? 0.60 : 1.0))
+                            .background(Color.white.opacity(0.03))
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.white.opacity(0.1), lineWidth: 0.5)
+                    )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+
+            // Level meters. While transmitting, the IN meter (RX
+            // modem level) is meaningless, so it becomes the MIC
+            // meter: the post-AGC speech level fed to the encoder.
+            VStack(spacing: 6) {
+                if viewModel.radioIsTransmitting {
+                    MeterView(label: "MIC", level: viewModel.txSpeechLevel)
+                } else {
+                    MeterView(label: "IN", level: viewModel.inputLevel)
+                }
+                MeterView(label: "OUT", level: viewModel.outputLevel)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+
+            // Decoded callsign banner (auto-dismisses after 10s)
+            if !viewModel.decodedCallsign.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.green)
+                    Text(viewModel.decodedCallsign)
+                        .font(.system(size: 18, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.green)
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 20)
+                .background(Color.green.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .padding(.top, 10)
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
 }
 
-// MARK: - Radio Control Panel (IC-705)
+// MARK: - Radio Control Panel
 
-/// Frequency / mode display + push-to-talk for the connected IC-705.
+/// Frequency, mode and guarded push-to-talk for the selected network radio.
 struct RadioControlPanel: View {
     @ObservedObject var viewModel: TransceiverViewModel
+    let flex: FlexRadioController?
+    @Environment(\.scenePhase) private var scenePhase
+    @GestureState private var touching = false
     @State private var pttActive = false
     /// Debounced release: a micro touch-loss while pressing hard (finger
     /// roll, contact-shape change) must not end the over — the touch coming
@@ -233,36 +257,53 @@ struct RadioControlPanel: View {
         return String(format: "%.4f MHz", mhz)
     }
 
+    private var pttLabel: String {
+        if viewModel.radioIsTransmitting { return "TRANSMITTING" }
+        if let flex {
+            if !flex.settings.allowTX { return "RECEIVE ONLY" }
+            if pttActive { return "REQUESTING PTT" }
+            if !viewModel.canPTT && viewModel.isRunning { return "TX UNAVAILABLE" }
+        }
+        return "HOLD TO TALK"
+    }
+
+    private var icomDial: some View {
+        HStack {
+            // Connection state
+            Circle()
+                .fill(viewModel.radioConnected ? .green : (viewModel.radioConnecting ? .yellow : .gray))
+                .frame(width: 8, height: 8)
+            Text(viewModel.radioConnected
+                 ? (viewModel.radioStreamStatusText.isEmpty
+                    ? (viewModel.radioName.isEmpty ? "IC-705" : viewModel.radioName)
+                    : viewModel.radioStreamStatusText)
+                 : (viewModel.radioConnecting ? "Connecting…" : "Not connected"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer()
+            Text(freqText)
+                .font(.system(size: 16, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+            Text("\(viewModel.radioMode.description)\(viewModel.radioDataMode ? "-D" : "")")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.cyan)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.cyan.opacity(0.15))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+        }
+    }
+
     var body: some View {
         VStack(spacing: 8) {
-            HStack {
-                // Connection state
-                Circle()
-                    .fill(viewModel.radioConnected ? .green : (viewModel.radioConnecting ? .yellow : .gray))
-                    .frame(width: 8, height: 8)
-                Text(viewModel.radioConnected
-                     ? (viewModel.radioStreamStatusText.isEmpty
-                        ? (viewModel.radioName.isEmpty ? "IC-705" : viewModel.radioName)
-                        : viewModel.radioStreamStatusText)
-                     : (viewModel.radioConnecting ? "Connecting…" : "Not connected"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                Text(freqText)
-                    .font(.system(size: 16, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white)
-                Text("\(viewModel.radioMode.description)\(viewModel.radioDataMode ? "-D" : "")")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.cyan)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.cyan.opacity(0.15))
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            if let flex {
+                FlexReceiverControls(flex: flex)
+            } else {
+                icomDial
             }
 
-            // Push-to-talk
-            Text(viewModel.radioIsTransmitting ? "TRANSMITTING" : "HOLD TO TALK")
+            Text(pttLabel)
                 .font(.system(size: 15, weight: .bold, design: .monospaced))
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
@@ -273,39 +314,85 @@ struct RadioControlPanel: View {
                     RoundedRectangle(cornerRadius: 10)
                         .stroke(viewModel.radioIsTransmitting ? Color.red : Color.white.opacity(0.15), lineWidth: 1)
                 )
-                .opacity(viewModel.radioConnected && viewModel.isRunning ? 1 : 0.4)
+                .opacity(viewModel.canPTT || viewModel.radioIsTransmitting ? 1 : 0.6)
                 .gesture(
                     DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            if let pending = pttReleaseTask {
-                                // Touch back within the debounce window — keep transmitting.
-                                pending.cancel()
-                                pttReleaseTask = nil
-                                appLog("PTT: touch returned within debounce — hold continues")
-                            }
-                            guard !pttActive, viewModel.radioConnected, viewModel.isRunning else { return }
-                            pttActive = true
-                            viewModel.pttDown()
-                        }
-                        .onEnded { _ in
-                            guard pttActive, pttReleaseTask == nil else { return }
-                            pttReleaseTask = Task {
-                                try? await Task.sleep(for: .milliseconds(200))
-                                guard !Task.isCancelled else { return }
-                                pttActive = false
-                                pttReleaseTask = nil
-                                // Timestamps the UI-level release decision so
-                                // field logs can tell a real release from a
-                                // system-cancelled touch followed by a re-key.
-                                appLog("PTT: release debounce elapsed — unkey requested")
-                                viewModel.pttUp()
-                            }
-                        }
+                        .updating($touching) { _, down, _ in down = true }
                 )
+                // GestureState also resets on cancellation, when onEnded can be skipped.
+                .onChange(of: touching) { _, down in
+                    if down {
+                        pttReleaseTask?.cancel()
+                        pttReleaseTask = nil
+                        guard !pttActive, viewModel.canPTT, scenePhase == .active else { return }
+                        pttActive = true
+                        viewModel.pttDown()
+                    } else if pttActive {
+                        pttReleaseTask = Task {
+                            try? await Task.sleep(for: .milliseconds(200))
+                            guard !Task.isCancelled else { return }
+                            releasePTT()
+                        }
+                    }
+                }
+                .onChange(of: scenePhase) { if scenePhase != .active { releasePTT() } }
+                .onChange(of: viewModel.radioConnected) { if !viewModel.radioConnected { releasePTT() } }
+                .onChange(of: viewModel.isRunning) { if !viewModel.isRunning { releasePTT() } }
+                .onDisappear { releasePTT() }
         }
         .padding(12)
         .background(Color.white.opacity(0.04))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func releasePTT() {
+        pttReleaseTask?.cancel()
+        pttReleaseTask = nil
+        guard pttActive else { return }
+        pttActive = false
+        viewModel.pttUp()
+    }
+}
+
+private struct FlexReceiverControls: View {
+    @ObservedObject var flex: FlexRadioController
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Circle()
+                    .fill(flex.isConnected ? .green : (flex.isConnecting ? .yellow : .gray))
+                    .frame(width: 8, height: 8)
+                Text("FlexRadio")
+                Spacer()
+                if flex.isTransmitting {
+                    Text(flex.watts.map { String(format: "FWD %.1f W", $0) } ?? "FWD —")
+                    Text(flex.swr.map { String(format: "SWR %.2f", $0) } ?? "SWR —")
+                } else if flex.isConnected {
+                    Text(flex.statusText)
+                } else {
+                    Text(flex.isConnecting ? "Connecting…" : "Connect in Settings")
+                }
+            }
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+
+            if flex.isConnected {
+                if !flex.streamStatusText.isEmpty && flex.streamStatusText != flex.statusText {
+                    Text(flex.streamStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                FlexDial(flex: flex)
+                if flex.settings.allowTX { FlexPowerControl(flex: flex) }
+            } else if !flex.statusText.isEmpty && !flex.isConnecting {
+                Text(flex.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
     }
 }
 
@@ -318,18 +405,19 @@ struct StatusBar: View {
     let snr: Float
     let freqOffset: Float
     let isRunning: Bool
+    var transmitting = false
     var reporterEnabled: Bool = false
     var reporterConnected: Bool = false
     
     var body: some View {
         HStack(spacing: 0) {
             // Mode badge
-            Text("RX")
+            Text(transmitting ? "TX" : "RX")
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(Color.blue.opacity(0.6))
+                .background((transmitting ? Color.red : Color.blue).opacity(0.6))
                 .clipShape(RoundedRectangle(cornerRadius: 4))
             
             Spacer()
@@ -395,6 +483,7 @@ struct StatusBar: View {
 
 struct BottomControls: View {
     @ObservedObject var viewModel: TransceiverViewModel
+    var compact = false
     
     var body: some View {
         VStack(spacing: 12) {
@@ -417,28 +506,34 @@ struct BottomControls: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             }
             .buttonStyle(.plain)
-            
-            // Device info + background hint
-            VStack(spacing: 2) {
-                HStack(spacing: 4) {
-                    Text("RX: \(viewModel.currentInputDevice)")
-                    Text("·")
-                    Text("TX: \(viewModel.currentOutputDevice)")
-                }
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(Color.gray.opacity(0.5))
-                .lineLimit(1)
-                
-                HStack(spacing: 4) {
-                    Text("Mic: \(viewModel.userMicDevice)")
-                    Text("·")
-                    Text("Spk: \(viewModel.userSpeakerDevice)")
-                }
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(Color.gray.opacity(0.5))
-                .lineLimit(1)
-                if viewModel.isRunning {
-                    BackgroundHintLabel(viewModel: viewModel)
+
+            if !compact {
+                // Device info + background hint
+                VStack(spacing: 2) {
+                    HStack(spacing: 4) {
+                        if let radio = viewModel.radioController, radio.usingFlex {
+                            Text(radio.isConnected ? radio.radioName : "SmartSDR · DAX RX \(radio.flex.settings.dax)")
+                        } else {
+                            Text("RX: \(viewModel.currentInputDevice)")
+                            Text("·")
+                            Text("TX: \(viewModel.currentOutputDevice)")
+                        }
+                    }
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.gray.opacity(0.5))
+                    .lineLimit(1)
+
+                    HStack(spacing: 4) {
+                        Text("Mic: \(viewModel.userMicDevice)")
+                        Text("·")
+                        Text("Spk: \(viewModel.userSpeakerDevice)")
+                    }
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.gray.opacity(0.5))
+                    .lineLimit(1)
+                    if viewModel.isRunning {
+                        BackgroundHintLabel(viewModel: viewModel)
+                    }
                 }
             }
         }
@@ -451,7 +546,7 @@ struct BottomControls: View {
 struct BackgroundHintLabel: View {
     @ObservedObject var viewModel: TransceiverViewModel
     private let authStatus = CLLocationManager().authorizationStatus
-    
+
     var body: some View {
         if authStatus == .authorizedAlways {
             Text("Continues in background")
@@ -820,5 +915,5 @@ private func formatETA(_ seconds: Double) -> String {
 }
 
 #Preview {
-    TransceiverView(reporter: FreeDVReporter(), radioController: IcomRadioController())
+    TransceiverView(reporter: FreeDVReporter(), radioController: RadioController())
 }

@@ -29,9 +29,9 @@ class TransceiverViewModel: ObservableObject {
     private let audioManager = AudioManager()
     private let deviceManager = AudioDeviceManager()
 
-    /// IC-705 WiFi radio controller (injected from the shared instance so the
+    /// Network radio controller (injected from the shared instance so the
     /// Settings and Receiver tabs drive the same connection).
-    private(set) var radioController: IcomRadioController?
+    private(set) var radioController: RadioController?
     
     /// FreeDV Reporter integration — set from the view layer.
     var reporter: FreeDVReporter? {
@@ -79,7 +79,7 @@ class TransceiverViewModel: ObservableObject {
     // Recording state
     @Published var isRecording = false
 
-    // IC-705 radio state (mirrored from radioController each tick)
+    // Network radio state (mirrored from radioController each tick)
     @Published var radioConnected = false
     @Published var radioConnecting = false
     @Published var radioStatusText = ""
@@ -91,8 +91,9 @@ class TransceiverViewModel: ObservableObject {
     @Published var radioDataMode = false
     @Published var radioIsTransmitting = false
 
-    /// Whether the IC-705 WiFi source is selected in settings.
-    var usingRadioSource: Bool { RadioSettings.audioInputSource == .icomRadio }
+    /// Whether a network source is selected in settings.
+    var usingRadioSource: Bool { RadioSettings.audioInputSource != .device }
+    var canPTT: Bool { isRunning && radioConnected && radioController?.canPTT == true }
 
     // Background decode health indicator
     @Published var backgroundHealthText: String = ""
@@ -110,7 +111,7 @@ class TransceiverViewModel: ObservableObject {
     /// Prevent Task accumulation — skip tick if previous Task is still running
     private var isProcessingTick = false
 
-    // Debounce state for mirroring the IC-705 dial to the FreeDV Reporter.
+    // Debounce state for mirroring the radio dial to the FreeDV Reporter.
     private var reporterFreqCandidate: UInt64 = 0
     private var reporterFreqCandidateSince: Date?
 
@@ -126,10 +127,11 @@ class TransceiverViewModel: ObservableObject {
     }
 
     /// Inject the shared radio controller and wire it into the audio manager.
-    func attachRadioController(_ controller: IcomRadioController) {
+    func attachRadioController(_ controller: RadioController) {
         guard radioController == nil else { return }
         radioController = controller
         audioManager.radioController = controller
+        controller.flex.onTXEnded = { [weak self] in self?.audioManager.abortTX() }
     }
 
     @MainActor deinit {
@@ -200,16 +202,17 @@ class TransceiverViewModel: ObservableObject {
                 }
                 self.isRecording = self.audioManager.wavRecorder != nil
 
-                // Mirror IC-705 radio state for the UI.
+                // Mirror network radio state for the UI.
                 if let radio = self.radioController {
+                    if radio.isRunning != amIsRunning { radio.isRunning = amIsRunning }
                     self.radioConnected = radio.isConnected
-                    if case .connecting = radio.connectionState { self.radioConnecting = true } else { self.radioConnecting = false }
+                    self.radioConnecting = radio.isConnecting
                     self.radioStatusText = radio.statusText
                     self.radioStreamStatusText = radio.streamStatusText
                     self.radioName = radio.radioName
                     self.radioFrequencyHz = radio.frequencyHz
-                    self.radioMode = radio.mode
-                    self.radioDataMode = radio.dataMode
+                    self.radioMode = radio.icom.mode
+                    self.radioDataMode = radio.icom.dataMode
                     self.radioIsTransmitting = radio.isTransmitting
                 }
                 self.syncReporterFrequencyFromRadio()
@@ -248,16 +251,16 @@ class TransceiverViewModel: ObservableObject {
         }
     }
 
-    // MARK: - IC-705 Radio Actions
+    // MARK: - Network Radio Actions
 
     func connectRadio() { radioController?.connect() }
     func disconnectRadio() { radioController?.disconnect() }
 
-    /// While the IC-705 is the audio source, mirror its dial frequency to the
+    /// While a network radio is the audio source, mirror its dial frequency to the
     /// FreeDV Reporter. Debounced: the value must sit unchanged for 0.5 s
     /// before it is pushed, so spinning the dial doesn't spam freq_change.
     /// The reporter goes online only while actually operating: decoding
-    /// started (START), and — when the IC-705 is the audio source — the
+    /// started (START), and — when using network audio — the
     /// radio connected. Idle app = no presence on qso.freedv.org.
     private func updateReporterOperatingState() {
         guard let reporter else { return }
@@ -277,24 +280,39 @@ class TransceiverViewModel: ObservableObject {
             reporterFreqCandidateSince = Date()
         } else if let since = reporterFreqCandidateSince,
                   Date().timeIntervalSince(since) >= 0.5 {
-            appLog("Reporter: frequency synced from IC-705 → \(hz) Hz")
+            appLog("Reporter: frequency synced from radio → \(hz) Hz")
             reporter.frequencyHz = hz
             reporterFreqCandidateSince = nil
         }
     }
 
     func tuneRadio(toHz hz: UInt64) { radioController?.setFrequency(hz) }
-    func setRadioMode(_ mode: RadioMode) { radioController?.setMode(mode) }
 
     /// Push-to-talk down: begin FreeDV transmit.
     func pttDown() {
-        guard radioConnected else { return }
-        audioManager.startTX()
+        guard canPTT, let radio = radioController else { return }
+        if radio.usingFlex && !radio.isTransmitting {
+            radio.flex.requestPTT { [weak self, weak radio] in
+                guard let self, let radio, self.audioManager.isRunning else {
+                    radio?.flex.releasePTT()
+                    return
+                }
+                self.audioManager.startTX()
+                if !self.audioManager.isTransmitting { radio.flex.releasePTT() }
+            }
+        } else {
+            audioManager.startTX()
+        }
     }
 
     /// Push-to-talk up: stop FreeDV transmit.
     func pttUp() {
-        audioManager.stopTX()
+        if !audioManager.isTransmitting, let radio = radioController, radio.usingFlex {
+            // The finger can lift before the xmit reply or interlock arrives.
+            radio.flex.releasePTT()
+        } else {
+            audioManager.stopTX()
+        }
     }
 
     func toggleDeferredDecodePause() {
@@ -356,6 +374,7 @@ class TransceiverViewModel: ObservableObject {
             object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.audioManager.cancelFlexTransmit()
                 self?.pauseDeferredDecodeForLifecycleIfNeeded()
             }
         }

@@ -124,7 +124,7 @@ class FreeDVReporter {
     // MARK: - Connect / Disconnect
 
     /// True while the app is actually on the air: decoding started, and the
-    /// IC-705 connected when it is the audio source. Until then the app
+    /// network radio connected when selected. Until then the app
     /// stays off qso.freedv.org entirely (no idle presence).
     private(set) var isOperating = false
 
@@ -396,10 +396,15 @@ class FreeDVReporter {
             osVersion = "iOS \(UIDevice.current.systemVersion)"
             #endif
 
-            // RX-only SWL unless the IC-705 WiFi transmit path is available.
+            // Report receive-only operation unless the selected radio permits TX.
             // (Evaluated at connect time; changing the audio source while
             // connected takes effect on the next reconnect.)
-            let rxOnly = !(RadioSettings.audioInputSource == .icomRadio && RadioSettings.enableTx)
+            let rxOnly: Bool
+            switch RadioSettings.audioInputSource {
+            case .device: rxOnly = true
+            case .icomRadio: rxOnly = !RadioSettings.enableTx
+            case .flexRadio: rxOnly = !FlexSettings.saved.allowTX
+            }
             auth = [
                 "role": "report",
                 "callsign": callsign.uppercased(),

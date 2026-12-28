@@ -1,14 +1,20 @@
 # RADE Decode — FreeDV RADE client for iOS
 
-**Digital voice for HF radio, powered by a neural codec — receive with any radio, transmit wirelessly with an Icom IC-705.**
+**This iOS fork adds native FlexRadio support to RADE Decode.** It uses SmartSDR slice control and direct DAX audio on a trusted LAN or VPN. It also includes experimental SmartLink support.
+
+[FlexRadio setup and testing](docs/flexradio.md) · [SmartLink registration and pairing](docs/smartlink.md) · [Android FlexRadio fork](https://github.com/rjairam/RADE_decode_Android/tree/feature/flexradio)
+
+Start with **Settings → Radio → Audio Source → FlexRadio**. Enter the radio's IPv4 address and select an unused DAX RX channel. **Allow transmit** defaults to off. This port has been tested with a simulated radio and still needs hardware verification.
 
 [English](#english) | [日本語](#日本語) | [繁體中文](#繁體中文) | [简体中文](#简体中文)
 
-![Screenshot](images/Screenshot.PNG "Screenshot")
+<img src="images/FlexRadio-simulator.png" alt="Receiver connected to a simulated FlexRadio on 14.236 MHz in DIGU, with DAX audio and receive-only mode" width="310">
 
-**TestFlight:** https://testflight.apple.com/join/3yT3Q7h9
+*Receiver on the iPhone simulator with DAX audio from a loopback test radio.*
 
-Code: https://github.com/pepefrog1234/RADE_decode · Android port: https://github.com/pepefrog1234/RADE_decode_Android · Peter's fork: https://github.com/peterbmarks/RADE_decode
+Build this fork from source for FlexRadio support. The [original screenshot](images/Screenshot.PNG) and [TestFlight build](https://testflight.apple.com/join/3yT3Q7h9) belong to the upstream app.
+
+Upstream: https://github.com/pepefrog1234/RADE_decode · Android port: https://github.com/pepefrog1234/RADE_decode_Android · Peter's fork: https://github.com/peterbmarks/RADE_decode
 
 ---
 
@@ -18,10 +24,11 @@ Code: https://github.com/pepefrog1234/RADE_decode · Android port: https://githu
 
 RADE Decode is an iOS transceiver app for **FreeDV RADE** (Radio Autoencoder), the machine-learning digital voice mode for HF SSB radio. The RADE V1 neural codec runs entirely on the iPhone — a pure C port with built-in model weights, no Python and no network required for decoding.
 
-There are two ways to use it:
+Choose a source in Settings.
 
 - **Audio-in receiver** — decode RADE from any SSB radio through the iPhone microphone or a USB audio interface.
-- **Full wireless transceiver** — pair with an **Icom IC-705 over Wi-Fi** (RS-BA1 compatible LAN protocol) for receive, transmit, and rig control with no cables at all.
+- **FlexRadio** — connect to a FLEX-6000 or FLEX-8000 running SmartSDR v3 or later. Use an independent slice or follow an existing station, tune from Reporter and exchange DAX audio directly with the radio.
+- **IC-705 wireless transceiver** — pair with an **Icom IC-705 over Wi-Fi** (RS-BA1 compatible LAN protocol) for receive, transmit, and rig control with no cables at all.
 
 ### Features
 
@@ -52,8 +59,9 @@ There are two ways to use it:
 
 ### Requirements
 
-- iPhone running iOS 18 or later
-- For wireless operation: Icom IC-705 (Wi-Fi enabled, access-point mode or shared LAN)
+- iPhone running iOS 18.6 or later
+- For FlexRadio operation see the [setup guide](docs/flexradio.md).
+- For Icom operation: Icom IC-705 (Wi-Fi enabled, access-point mode or shared LAN)
 - For audio-in decoding: any SSB receiver plus the iPhone mic or a USB audio interface
 
 ### Getting started (IC-705)

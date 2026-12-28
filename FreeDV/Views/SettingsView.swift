@@ -7,7 +7,7 @@ import Combine
 /// Settings page for audio device selection and app configuration.
 struct SettingsView: View {
     @Bindable var reporter: FreeDVReporter
-    @ObservedObject var radioController: IcomRadioController
+    @ObservedObject var radioController: RadioController
     @StateObject private var deviceManager = AudioDeviceManager()
     @StateObject private var locationHelper = LocationHelper()
     @AppStorage("fftEnabledPreference") private var fftEnabledPreference = true
@@ -17,10 +17,9 @@ struct SettingsView: View {
     @AppStorage("audioInputSource") private var audioSourceRaw = AudioInputSource.device.rawValue
     @AppStorage(RADEMode.v2Key) private var radeV2Enabled = false
 
-    /// IC-705 WiFi is the audio source — the reporter frequency follows the
-    /// radio dial and is not manually editable.
+    /// Reporter follows the confirmed dial of either network radio.
     private var frequencyLockedToRadio: Bool {
-        audioSourceRaw == AudioInputSource.icomRadio.rawValue
+        audioSourceRaw != AudioInputSource.device.rawValue
     }
     
     var body: some View {
@@ -60,12 +59,12 @@ struct SettingsView: View {
                 }
 
                 if frequencyLockedToRadio {
-                    // Frequency follows the IC-705 dial — shown locked.
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Frequency")
                                 .foregroundStyle(.secondary)
-                            Text("Synced from IC-705")
+                            Text(audioSourceRaw == AudioInputSource.flexRadio.rawValue
+                                 ? "Follows FlexRadio" : "Synced from IC-705")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                         }
@@ -147,13 +146,12 @@ struct SettingsView: View {
             }
             }
 
-            // IC-705 WiFi radio
             RadioSettingsSection(radio: radioController)
 
             // Audio devices section
             Section("Transceiver Audio Devices") {
                 #if os(iOS)
-                if !deviceManager.availableInputs.isEmpty {
+                if audioSourceRaw != AudioInputSource.flexRadio.rawValue && !deviceManager.availableInputs.isEmpty {
                     if deviceManager.currentInputName == kUnknownAudioDeviceName {
                         NavigationLink("Select Input Device") {
                             InputDevicePickerView(deviceManager: deviceManager)
@@ -164,7 +162,7 @@ struct SettingsView: View {
                         }
                     }
                 }
-                if !deviceManager.availableOutputs.isEmpty {
+                if audioSourceRaw != AudioInputSource.flexRadio.rawValue && !deviceManager.availableOutputs.isEmpty {
                     if deviceManager.currentOutputName == kUnknownAudioDeviceName {
                         NavigationLink("Select Output Device") {
                             OutputDevicePickerView(deviceManager: deviceManager)
@@ -784,30 +782,54 @@ private struct LicenseRow: View {
     }
 }
 
-// MARK: - IC-705 WiFi Settings
+// MARK: - Radio Settings
 
 struct RadioSettingsSection: View {
-    @ObservedObject var radio: IcomRadioController
+    @ObservedObject var radio: RadioController
 
     @AppStorage("audioInputSource") private var audioSourceRaw = AudioInputSource.device.rawValue
+
+    var body: some View {
+        Section("Radio") {
+            Picker("Audio Source", selection: Binding(
+                get: { audioSourceRaw },
+                set: { source in
+                    guard !radio.isRunning, source != audioSourceRaw else { return }
+                    radio.disconnect()
+                    audioSourceRaw = source
+                }
+            )) {
+                Text("Device (Mic / USB)").tag(AudioInputSource.device.rawValue)
+                Text("IC-705 WiFi").tag(AudioInputSource.icomRadio.rawValue)
+                Text("FlexRadio").tag(AudioInputSource.flexRadio.rawValue)
+            }
+            .disabled(radio.isRunning)
+            if radio.isRunning {
+                Text("Stop the receiver to change the audio source.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if audioSourceRaw == AudioInputSource.flexRadio.rawValue {
+            FlexSettingsView(flex: radio.flex)
+        } else if audioSourceRaw == AudioInputSource.icomRadio.rawValue {
+            IcomSettingsSection(radio: radio.icom)
+        }
+    }
+}
+
+private struct IcomSettingsSection: View {
+    @ObservedObject var radio: IcomRadioController
     @AppStorage("radioHost") private var host = RadioSettings.defaultHost
     @AppStorage("radioControlPort") private var controlPort = Int(RadioSettings.defaultControlPort)
     @AppStorage("radioUsername") private var username = ""
     @AppStorage("radioEnableTx") private var enableTx = true
-    @AppStorage("txMicGainDb") private var txMicGainDb: Double = 0
     @State private var password = ""
     @State private var showPassword = false
 
-    private var radioSelected: Bool { audioSourceRaw == AudioInputSource.icomRadio.rawValue }
-
     var body: some View {
-        Section("Radio (IC-705 WiFi)") {
-            Picker("Audio Source", selection: $audioSourceRaw) {
-                Text("Device (Mic / USB)").tag(AudioInputSource.device.rawValue)
-                Text("IC-705 WiFi").tag(AudioInputSource.icomRadio.rawValue)
-            }
-
-            if radioSelected {
+        Section("IC-705 WiFi") {
+            Group {
                 HStack {
                     Text("Radio IP")
                     Spacer()
@@ -863,18 +885,7 @@ struct RadioSettingsSection: View {
                 }
                 Toggle("Enable Transmit", isOn: $enableTx)
                 if enableTx {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("TX Mic Gain")
-                            Spacer()
-                            Text(String(format: "%+.0f dB", txMicGainDb))
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $txMicGainDb, in: -12...12, step: 1)
-                        Text("Trim applied after the automatic mic level control. Leave at 0 dB unless the other station reports your voice too loud or too quiet.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    TxMicGainControl()
                 }
 
                 HStack {
@@ -921,8 +932,27 @@ struct RadioSettingsSection: View {
     }
 }
 
+struct TxMicGainControl: View {
+    @AppStorage("txMicGainDb") private var txMicGainDb: Double = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("TX Mic Gain")
+                Spacer()
+                Text(String(format: "%+.0f dB", txMicGainDb))
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: $txMicGainDb, in: -12...12, step: 1)
+            Text("Trim applied after the automatic mic level control. Leave at 0 dB unless the other station reports your voice too loud or too quiet.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 #Preview {
     NavigationStack {
-        SettingsView(reporter: FreeDVReporter(), radioController: IcomRadioController())
+        SettingsView(reporter: FreeDVReporter(), radioController: RadioController())
     }
 }

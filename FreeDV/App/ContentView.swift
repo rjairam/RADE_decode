@@ -4,8 +4,8 @@ import Combine
 
 struct ContentView: View {
     @State private var reporter = FreeDVReporter()
-    /// Shared IC-705 controller — same instance drives the Receiver and Settings tabs.
-    @StateObject private var radioController = IcomRadioController()
+    /// Shared network radio controller — same instance drives the Receiver and Settings tabs.
+    @StateObject private var radioController = RadioController()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding = false
     @State private var showOnboarding = false
@@ -17,7 +17,7 @@ struct ContentView: View {
                     Label("Receiver", systemImage: "antenna.radiowaves.left.and.right")
                 }
             
-            ReporterStationsView(reporter: reporter)
+            ReporterStationsView(reporter: reporter, radioController: radioController)
                 .tabItem {
                     Label("Stations", systemImage: "globe")
                 }

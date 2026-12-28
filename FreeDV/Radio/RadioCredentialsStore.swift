@@ -16,6 +16,7 @@ import UIKit
 enum AudioInputSource: String {
     case device        // iPhone mic / USB sound card (existing behaviour)
     case icomRadio     // IC-705 over WiFi
+    case flexRadio     // SmartSDR DAX on LAN or SmartLink
 }
 
 enum RadioSettings {

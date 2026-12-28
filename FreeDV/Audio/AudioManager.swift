@@ -119,12 +119,12 @@ class AudioManager: ObservableObject {
     /// updated in background/deferred modes, so reports read this instead.
     private var latestFrameSNR: Float = 0
 
-    // MARK: - IC-705 WiFi integration
+    // MARK: - Network radio integration
 
     /// Radio controller (set by the view model). Used for network RX/TX audio.
     /// RX audio is wired immediately so diagnostics work before START; actual
     /// decoding is gated inside feedRadioRxSamples.
-    var radioController: IcomRadioController? {
+    var radioController: RadioController? {
         didSet {
             radioController?.onRxAudio = { [weak self] samples in
                 self?.feedRadioRxSamples(samples)
@@ -158,6 +158,8 @@ class AudioManager: ObservableObject {
         }
     }()
     private let txQueue = DispatchQueue(label: "com.freedv.rade.tx", qos: .userInitiated)
+    /// Bound to one connection for the duration of an over. TX queue only.
+    private var txSink: (([Int16], Bool) -> Void)?
     /// Speech level control before LPCNet (see TxSpeechAGC). txQueue-confined.
     private let txSpeechAGC = TxSpeechAGC()
     // TX diagnostics (txQueue-confined). Speech stats are interval maxima /
@@ -887,7 +889,7 @@ class AudioManager: ObservableObject {
         // Network RX: samples come from the radio, not the local engine — a
         // local rebuild can't help. The radio controller's PCM watchdog and
         // auto-reconnect own recovery of the network path.
-        if RadioSettings.audioInputSource == .icomRadio {
+        if RadioSettings.audioInputSource != .device {
             return
         }
         let now = Date()
@@ -1010,7 +1012,7 @@ class AudioManager: ObservableObject {
     /// foreground uses raw capture (`.measurement`); background execution
     /// uses `.default` for better iOS reliability.
     ///
-    /// IC-705 network mode uses `.default` for the WHOLE session: the modem
+    /// Network radio mode uses `.default` for the WHOLE session: the modem
     /// never comes from the mic there, and `.measurement` strips the system's
     /// output processing too — the built-in speaker plays noticeably quieter
     /// and no digital makeup can recover it (field report: "speaker quiet
@@ -1020,7 +1022,7 @@ class AudioManager: ObservableObject {
     /// mode is never switched mid-session (a switch at PTT once left the mic
     /// silent on some devices).
     private func preferredSessionModeForCurrentState() -> AVAudioSession.Mode {
-        if RadioSettings.audioInputSource == .icomRadio { return .default }
+        if RadioSettings.audioInputSource != .device { return .default }
         return backgroundMode ? .default : .measurement
     }
     
@@ -1033,7 +1035,7 @@ class AudioManager: ObservableObject {
     }
     
     /// Foreground RX isolation mode — disabled so decoded audio plays through
-    /// the user's selected speaker output device (also covers IC-705 network
+    /// the user's selected speaker output device (also covers network radio
     /// RX, which has no mic-to-speaker feedback path).
     private func isForegroundRxIsolationEnabled() -> Bool {
         return false
@@ -1548,9 +1550,9 @@ class AudioManager: ObservableObject {
         assert(Thread.isMainThread, "installInputTapIfNeeded must run on the main thread")
         guard !isInputTapInstalled else { return true }
         // Never install the RX tap while transmitting (TX owns bus 0's tap), or
-        // in IC-705 mode where modem audio arrives over the network, not the mic.
+        // in network radio mode where modem audio arrives over the network, not the mic.
         guard !txTapInstalled, !isTransmitting else { return false }
-        if RadioSettings.audioInputSource == .icomRadio { return false }
+        if RadioSettings.audioInputSource != .device { return false }
 
         // Validate format — inputNode.outputFormat can return 0 channels / 0 Hz
         // when the audio session isn't fully ready or the route changed.
@@ -1668,7 +1670,7 @@ class AudioManager: ObservableObject {
         audioEngine.connect(speakerMixer, to: audioEngine.mainMixerNode, format: speechFormat)
         // microphoneInputNode is attached but not connected (prepared for future TX)
         
-        // Determine the modem input source: local device (mic/USB) or IC-705 WiFi.
+        // Determine the modem input source: local device (mic/USB) or a network radio.
         let inputSource = RadioSettings.audioInputSource
         var deviceInputFormat: AVAudioFormat?
 
@@ -1703,10 +1705,10 @@ class AudioManager: ObservableObject {
             }
             deviceInputFormat = inputFormat
         } else {
-            // IC-705 WiFi: modem audio arrives over the network at 8 kHz and is
+            // Network radio: modem audio arrives over the network at 8 kHz and is
             // fed directly to RADE (wired in radioController.didSet). No mic
             // tap or converter needed.
-            appLog("RX source: IC-705 WiFi (network audio → RADE)")
+            appLog("RX source: \(inputSource.rawValue) (network audio → RADE)")
         }
 
         shouldProcess = true
@@ -1806,14 +1808,10 @@ class AudioManager: ObservableObject {
         // Stop health monitoring
         stopHealthCheckTimer()
 
-        // Tear down TX hooks. The IC-705 network RX callback stays wired —
+        // Tear down TX hooks. The network radio RX callback stays wired —
         // feedRadioRxSamples gates on shouldProcess/input source.
-        if isTransmitting {
-            removeTxTap()
-            radioController?.setPTT(false)
-            reporter?.reportTx(transmitting: false)
-            DispatchQueue.main.async { self.isTransmitting = false }
-        }
+        if isTransmitting { abortTX() }
+        else if radioController?.usingFlex == true { radioController?.flex.releasePTT() }
 
         removeInputTapIfInstalled()
 
@@ -1885,13 +1883,37 @@ class AudioManager: ObservableObject {
         }
     }
     
-    // MARK: - TX (Transmit FreeDV to IC-705)
+    // MARK: - TX (Transmit FreeDV to radio)
 
-    /// Begin transmitting FreeDV: switch the radio to USB-D, key PTT, and start
+    /// An interruption can suspend the application before an EOO tail drains.
+    func cancelFlexTransmit() {
+        guard let radio = radioController, radio.usingFlex else { return }
+        if isTransmitting { abortTX() } else { radio.flex.releasePTT() }
+    }
+
+    /// A failed radio session must release the mic immediately. Cancel any
+    /// outstanding tail so it cannot unkey a subsequent connection.
+    func abortTX() {
+        guard isTransmitting || txStopping else { return }
+        pendingTxStop?.cancel()
+        pendingTxStop = nil
+        pendingTxUnkey?.cancel()
+        pendingTxUnkey = nil
+        txStopping = false
+        removeTxTap()
+        radioController?.setPTT(false)
+        reporter?.reportTx(transmitting: false)
+        setRealtimeDecodePaused(false)
+        isTransmitting = false
+        txSpeechLevel = -60
+        txQueue.async { [weak self] in self?.txSink = nil }
+    }
+
+    /// Begin transmitting FreeDV: prepare the radio and start
     /// capturing mic audio → LPCNet → RADE → WiFi audio stream. Half-duplex:
     /// RX decoding is paused while transmitting.
     func startTX() {
-        guard let radio = radioController, radio.isConnected else {
+        guard let radio = radioController, radio.isConnected, !radio.usingFlex || radio.isTransmitting else {
             appLog("TX: no radio connection — ignoring")
             return
         }
@@ -1937,16 +1959,20 @@ class AudioManager: ObservableObject {
                 txConverter = AVAudioConverter(from: monoFmt, to: txSpeechFormat)
             }
             installTxTap(inputFormat: micFormat)
+            guard txTapInstalled, txConverter != nil else { abortTX(); return }
             reporter?.reportTx(transmitting: true)
             return
         }
         appLog("TX: starting FreeDV transmit (engineRunning=\(audioEngine.isRunning) isRunning=\(isRunning))")
-        txMicBufferCount = 0
-        txModemSampleTotal = 0
-        txPacketCount = 0
+        let sink = radio.txSink()
         let micTrimDb = AudioManager.txMicGainDb
         txQueue.async { [weak self] in
             guard let self = self else { return }
+            self.txSink = sink
+            self.txMicBufferCount = 0
+            self.txModemSampleTotal = 0
+            self.txPacketCount = 0
+            self.radeWrapper.txReset()
             // Fresh over: forget the previous talker's level, restart stats.
             self.txSpeechAGC.reset()
             self.txSpeechAGC.manualGainDb = micTrimDb
@@ -1977,10 +2003,9 @@ class AudioManager: ObservableObject {
         }
 
         setRealtimeDecodePaused(true)
-        radeWrapper.txReset()
 
         // No session-mode switch here: the mode is fixed for the whole
-        // session (`.default` in IC-705 mode, see
+        // session (`.default` in network radio mode, see
         // preferredSessionModeForCurrentState). A switch at PTT once left
         // the mic silent on some devices; the speech level is TxSpeechAGC's job.
         radio.configureForFreeDVTransmitIfNeeded()
@@ -2001,6 +2026,12 @@ class AudioManager: ObservableObject {
         }
         appLog("TX: mic format ch=\(inputFormat.channelCount) sr=\(inputFormat.sampleRate) → 16kHz Int16")
         installTxTap(inputFormat: inputFormat)
+        guard txTapInstalled, txConverter != nil else {
+            removeTxTap()
+            radio.setPTT(false)
+            setRealtimeDecodePaused(false)
+            return
+        }
         _ = Self.removeTxDebugRecordingsOnce
         reporter?.reportTx(transmitting: true)
         // Synchronous (startTX runs on main): an async flip could lose a PTT
@@ -2067,7 +2098,7 @@ class AudioManager: ObservableObject {
             // 200 ms prebuffer threshold is crossed, so push the EOO through
             // with trailing silence (only zeros can remain stuck).
             self.sendTxModemSamples([Int16](repeating: 0, count: 1600))
-            radio?.noteTxAudioFlushing()
+            self.txSink?([], true)
             // Let the tail drain before unkeying: FIFO cushion (~200 ms) +
             // EOO (~144 ms) + padding (200 ms) + radio jitter buffer (400 ms).
             // A cancelled work item (re-key during the drain) never runs.
@@ -2211,12 +2242,12 @@ class AudioManager: ObservableObject {
 
     /// Send modem samples to the radio in ~20 ms chunks (160 samples @ 8 kHz).
     private func sendTxModemSamples(_ samples: [Int16]) {
-        guard let radio = radioController else { return }
+        guard let txSink else { return }
         let chunk = 160
         var i = 0
         while i < samples.count {
             let end = min(i + chunk, samples.count)
-            radio.sendTxAudio(Array(samples[i..<end]))
+            txSink(Array(samples[i..<end]), false)
             txPacketCount += 1
             i = end
         }
@@ -2343,19 +2374,18 @@ class AudioManager: ObservableObject {
     private var networkRxBatch: [Int16] = []
     private let networkRxBatchTarget = 800   // samples @ 8 kHz = 100 ms
 
-    /// Feed 8 kHz mono Int16 modem samples from an RX stream from the IC-705
-    /// (WiFi). Copies the samples and routes them through the shared decode path.
+    /// Feed 8 kHz mono Int16 samples from either network radio into the shared decoder.
     func feedRadioRxSamples(_ samples: [Int16]) {
         // Only decode network audio when it is the selected input source
         // (checked per call so a mid-session source switch takes effect and
         // the mic and network never feed RADE at the same time).
-        guard RadioSettings.audioInputSource == .icomRadio else { return }
+        guard RadioSettings.audioInputSource != .device else { return }
         guard shouldProcess else {
             networkRxBatch.removeAll(keepingCapacity: false)
             let now = Date()
             if lastIdleNetworkRxLogDate.map({ now.timeIntervalSince($0) > 10 }) ?? true {
                 lastIdleNetworkRxLogDate = now
-                appLog("AudioManager: IC-705 RX audio arriving but transceiver not started — press START to decode")
+                appLog("AudioManager: Network RX audio arriving but transceiver not started — press START to decode")
             }
             return
         }
@@ -2374,7 +2404,7 @@ class AudioManager: ObservableObject {
     }
 
     /// Shared modem-sample entry point used by both the device mic tap and the
-    /// IC-705 network RX stream. Input is 8 kHz mono Int16.
+    /// network radio RX stream. Input is 8 kHz mono Int16.
     private func feedModemSamples(_ samples: UnsafePointer<Int16>, count convertedCount: Int, needsRawCapture: Bool) {
         // Calculate input level for meter (throttled to ~10 Hz)
         // Skip in background — no one can see the meters
@@ -2412,7 +2442,7 @@ class AudioManager: ObservableObject {
         var shouldEnqueue = false
         processingBackpressureLock.lock()
         var effectiveMaxPending = maxPendingProcessingChunks
-        if !backgroundMode && RadioSettings.audioInputSource == .icomRadio {
+        if !backgroundMode && RadioSettings.audioInputSource != .device {
             // Network RX arrives at a metronomic 10 chunks/s and every dropped
             // chunk is a 100 ms hole that breaks weak-signal sync. A deeper
             // queue (2.4 s) rides out decode bursts instead of dropping;
@@ -2659,6 +2689,7 @@ class AudioManager: ObservableObject {
             }
         case .oldDeviceUnavailable:
             appLog("Audio device disconnected")
+            DispatchQueue.main.async { [weak self] in self?.cancelFlexTransmit() }
         default:
             break
         }
@@ -2674,7 +2705,7 @@ class AudioManager: ObservableObject {
         switch type {
         case .began:
             bgLog("Audio interruption began (phone call, alarm, etc.)")
-            // iOS pauses our audio engine automatically; just log it
+            DispatchQueue.main.async { [weak self] in self?.cancelFlexTransmit() }
             
         case .ended:
             bgLog("Audio interruption ended")

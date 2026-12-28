@@ -3,7 +3,7 @@ import SwiftUI
 /// Replaces the waterfall: a live list of FreeDV Reporter stations operating
 /// near the current dial frequency, grouped by kHz — finding an active
 /// frequency no longer needs a spectrum display (or its CPU cost). Tapping a
-/// row tunes the IC-705 there when connected.
+/// row tunes the connected radio.
 struct BandActivityView: View {
     var reporter: FreeDVReporter
     @ObservedObject var viewModel: TransceiverViewModel

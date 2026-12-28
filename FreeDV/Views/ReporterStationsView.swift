@@ -3,9 +3,38 @@ import SwiftUI
 /// Displays online FreeDV Reporter stations grouped by band.
 struct ReporterStationsView: View {
     var reporter: FreeDVReporter
+    @ObservedObject private var flex: FlexRadioController
+    @AppStorage("audioInputSource") private var source = AudioInputSource.device.rawValue
     @AppStorage("hiddenCallsigns") private var hiddenCallsignsData: Data = Data()
     @State private var showReportAlert = false
     @State private var reportCallsign = ""
+
+    init(reporter: FreeDVReporter, radioController: RadioController) {
+        self.reporter = reporter
+        flex = radioController.flex
+    }
+
+    private var flexConnected: Bool {
+        source == AudioInputSource.flexRadio.rawValue && flex.isConnected
+    }
+
+    @ViewBuilder
+    private func stationRow(_ station: ReporterStation) -> some View {
+        if flexConnected, let hz = station.frequencyHz, (1...1_000_000_000_000).contains(hz) {
+            Button {
+                guard flex.canTune else { return }
+                flex.setFrequency(hz)
+            } label: {
+                StationRow(station: station, onDial: flex.frequencyHz == hz)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!flex.canTune)
+            .accessibilityHint("Tune FlexRadio to \(flexMHz(hz))")
+        } else {
+            StationRow(station: station)
+        }
+    }
     
     private var hiddenCallsigns: Set<String> {
         (try? JSONDecoder().decode(Set<String>.self, from: hiddenCallsignsData)) ?? []
@@ -29,7 +58,7 @@ struct ReporterStationsView: View {
                 ForEach(groupedByBand, id: \.band) { group in
                     Section {
                         ForEach(group.stations) { station in
-                            StationRow(station: station)
+                            stationRow(station)
                                 .contextMenu {
                                     Button(role: .destructive) {
                                         hideStation(station.callsign)
@@ -99,6 +128,23 @@ struct ReporterStationsView: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .top) {
+                if flexConnected {
+                    VStack(alignment: .leading, spacing: 4) {
+                        FlexDial(flex: flex)
+                        if flex.canTune {
+                            Text(flex.settings.slice == nil
+                                 ? "Tap a station to tune FlexRadio."
+                                 : "Tap a station to retune the shared SmartSDR slice.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(.bar)
+                }
+            }
         }
     }
     
@@ -160,6 +206,7 @@ struct ReporterStationsView: View {
 
 struct StationRow: View {
     let station: ReporterStation
+    var onDial = false
     
     var body: some View {
         HStack {
@@ -214,9 +261,14 @@ struct StationRow: View {
             Spacer()
             
             VStack(alignment: .trailing, spacing: 2) {
-                if let freq = station.frequencyHz {
-                    Text(String(format: "%.3f", Double(freq) / 1_000_000))
+                if let freq = station.frequencyHz, freq > 0 {
+                    Text(String(format: freq % 1000 == 0 ? "%.3f" : "%.6f", Double(freq) / 1_000_000))
                         .font(.system(.caption, design: .monospaced))
+                }
+                if onDial {
+                    Label("On dial", systemImage: "checkmark")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
                 }
                 if let snr = station.lastRxSNR {
                     Text(String(format: "SNR %+.0f", snr))
@@ -239,5 +291,5 @@ struct StationRow: View {
 }
 
 #Preview {
-    ReporterStationsView(reporter: FreeDVReporter())
+    ReporterStationsView(reporter: FreeDVReporter(), radioController: RadioController())
 }
